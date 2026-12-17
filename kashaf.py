@@ -6,53 +6,27 @@ import os
 import secrets
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
+from analyze import dangling, safe, tags, url_lists
+from report import Terminal, render_html
 from scope import Scope, ScopeError, clean_host
 
 HERE = Path(__file__).resolve().parent
 BIN = Path(os.environ.get("KASHAF_BIN", HERE / "bin"))
-
-
-def log(msg):
-    print(msg, file=sys.stderr, flush=True)
+RECORDS = ("mx", "ns", "txt", "srv", "caa")
+MAX_ROUNDS = 3  # how often hosts found inside responses are themselves probed
 
 
 def write(path, items):
     path.write_text("".join(f"{x}\n" for x in sorted(items)))
     return path
-
-
-class Runner:
-    def __init__(self, out, timeout):
-        self.out, self.timeout, self.warnings = out, timeout, []
-
-    def warn(self, msg):
-        self.warnings.append(msg)
-        log(f"  [!] {msg}")
-
-    def tool(self, name, *args, stdin=None):
-        """Run a tool and return its stdout lines. A failure is recorded, not fatal."""
-        raw = self.out / "raw"
-        stamp = f"{len(list(raw.glob('*.out'))):02d}-{name}"
-        stdout, stderr = raw / f"{stamp}.out", raw / f"{stamp}.err"
-        with stdout.open("w") as o, stderr.open("w") as e:
-            try:
-                code = subprocess.run(
-                    [str(BIN / name), *map(str, args)], stdout=o, stderr=e, timeout=self.timeout,
-                    **({"input": stdin, "text": True} if stdin else {"stdin": subprocess.DEVNULL}),
-                ).returncode
-                if code:
-                    self.warn(f"{name} exited with {code}, see {stderr}")
-            except subprocess.TimeoutExpired:
-                self.warn(f"{name} stopped after {self.timeout}s, partial results kept")
-            except OSError as ex:
-                self.warn(f"{name} could not start: {ex}")
-        return stdout.read_text(errors="replace").splitlines()
 
 
 def jsonl(lines):
@@ -63,6 +37,15 @@ def jsonl(lines):
             continue
         if isinstance(row, dict):
             yield row
+
+
+def strings(value):
+    """Every string inside a JSON value."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, (list, dict)):
+        for item in value.values() if isinstance(value, dict) else value:
+            yield from strings(item)
 
 
 def crtsh(domain):
@@ -79,103 +62,317 @@ def crtsh(domain):
             time.sleep(5 * (attempt + 1))
 
 
-def passive(run, scope):
-    roots = sorted(scope.roots)
-    if not roots:
-        return set()
-    listing = write(run.out / "raw" / "roots.txt", roots)
-    found = run.tool("subfinder", "-dL", listing, "-all", "-silent", "-duc")
-    found += run.tool("gau", "--subs", stdin="\n".join(roots) + "\n")
-    for root in roots:
+class Kashaf:
+    def __init__(self, args, scope, out, ui):
+        self.args, self.scope, self.out, self.ui = args, scope, out, ui
+        self.raw = out / "raw"
+        self.lock, self.runs, self.warnings = threading.Lock(), 0, []
+        self.sources = {}   # host -> names of the steps that found it
+        self.dns = {}       # host -> {"ips", "cname", "cdn"}
+        self.records = {}   # host -> {record type: values}
+        self.ports = {}     # host -> open ports
+        self.sites = {}     # url -> httpx row
+        self.urls = set()   # historical and crawled URLs
+
+    # -- helpers
+
+    def warn(self, msg):
+        with self.lock:
+            self.warnings.append(msg)
+            self.ui.warn(msg)
+
+    def tool(self, name, *args, stdin=None):
+        """Run a tool and return its stdout lines. A failure is recorded, not fatal."""
+        with self.lock:
+            self.runs += 1
+            stamp = f"{self.runs:02d}-{name}"
+        stdout, stderr = self.raw / f"{stamp}.out", self.raw / f"{stamp}.err"
+        with stdout.open("w") as o, stderr.open("w") as e:
+            try:
+                code = subprocess.run(
+                    [str(BIN / name), *map(str, args)], stdout=o, stderr=e, timeout=self.args.timeout,
+                    **({"input": stdin, "text": True} if stdin else {"stdin": subprocess.DEVNULL}),
+                ).returncode
+                if code:
+                    self.warn(f"{name} exited with {code}, see {stderr}")
+            except subprocess.TimeoutExpired:
+                self.warn(f"{name} stopped after {self.args.timeout}s, partial results kept")
+            except OSError as ex:
+                self.warn(f"{name} could not start: {ex}")
+        return stdout.read_text(errors="replace").splitlines()
+
+    def listing(self, name, items):
+        with self.lock:
+            self.runs += 1
+            return write(self.raw / f"{self.runs:02d}-{name}.txt", items)
+
+    def headers(self):
+        return [x for h in self.args.header for x in ("-H", h)]
+
+    def add(self, names, source):
+        """Record in-scope names and return the ones not seen before."""
+        found = self.scope.filter(names)
+        new = found - set(self.sources)
+        for h in found:
+            self.sources.setdefault(h, set()).add(source)
+        return new
+
+    def add_urls(self, urls):
+        for url in map(str.strip, urls):
+            if url.startswith(("http://", "https://")) and safe(url) == url:
+                host = clean_host(url)
+                if host and self.scope.allows(host):
+                    self.urls.add(url)
+
+    @property
+    def live(self):
+        return {h for h, r in self.dns.items() if r["ips"]}
+
+    def lookup(self, hosts):
+        """Resolve names and return {host: {"ips", "cname", "cdn"}}."""
+        if not hosts:
+            return {}
+        cmd = ["-l", self.listing("to-resolve", hosts), "-a", "-aaaa", "-cname", "-cdn", "-json",
+               "-silent", "-duc", "-rl", self.args.dns_rate]
+        if self.args.resolvers:
+            cmd += ["-r", self.args.resolvers]
+        found = {}
+        for row in jsonl(self.tool("dnsx", *cmd)):
+            host = clean_host(row.get("host", ""))
+            ips = sorted(set((row.get("a") or []) + (row.get("aaaa") or [])))
+            cname = [safe(c) for c in row.get("cname") or []]
+            if host in hosts and (ips or cname):
+                found[host] = {"ips": ips, "cname": cname, "cdn": safe(row.get("cdn-name"))}
+        return found
+
+    def discover(self, names, source):
+        """Add names and resolve the new ones. Returns the new live hosts."""
+        found = self.lookup(self.add(names, source))
+        self.dns.update(found)
+        return {h for h, r in found.items() if r["ips"]}
+
+    # -- steps
+
+    def passive(self):
+        self.add(self.scope.exact, "scope file")
+        roots = sorted(self.scope.roots)
+        history = roots + sorted(h for h in self.scope.exact
+                                 if not any(h.endswith("." + r) for r in roots))
+
+        def certificates():
+            names = []
+            for root in roots:
+                try:
+                    names += crtsh(root)
+                except (OSError, ValueError) as e:
+                    self.warn(f"crt.sh failed for {root}: {e}")
+            return names
+
+        with ThreadPoolExecutor() as pool:
+            archive = pool.submit(self.tool, "gau", "--subs", stdin="\n".join(history) + "\n")
+            jobs = {}
+            if roots:
+                jobs["subfinder"] = pool.submit(self.tool, "subfinder", "-dL",
+                                                self.listing("roots", roots), "-all", "-silent", "-duc")
+                jobs["crt.sh"] = pool.submit(certificates)
+            for source, job in jobs.items():
+                self.add(job.result(), source)
+            self.add_urls(archive.result())
+            self.add(archive.result(), "web archives")
+
+    def dns_records(self):
+        cmd = ["-l", self.listing("records", self.live), "-json", "-silent", "-duc", "-axfr",
+               "-rl", self.args.dns_rate, *(f"-{r}" for r in RECORDS)]
+        if self.args.resolvers:
+            cmd += ["-r", self.args.resolvers]
+        names = []
+        for row in jsonl(self.tool("dnsx", *cmd)):
+            host = clean_host(row.get("host", ""))
+            if host not in self.sources:
+                continue
+            found = {r: sorted({safe(v) for v in row.get(r) or []}) for r in RECORDS}
+            self.records[host] = {r: v for r, v in found.items() if v}
+            names += [w for s in strings({k: row.get(k) for k in (*RECORDS, "axfr")}) for w in s.split()]
+        return self.discover(names, "DNS records")
+
+    def certificates(self):
+        names = self.tool("tlsx", "-l", self.listing("tls", self.live),
+                          "-san", "-cn", "-resp-only", "-silent", "-duc")
+        return self.discover(names, "TLS certificates")
+
+    def guess(self):
+        """Wordlist and permutation guesses, minus anything under wildcard DNS."""
+        words = [w.strip() for w in Path(self.args.wordlist).read_text().splitlines()]
+        names = {f"{w}.{r}" for r in self.scope.roots for w in words if w and not w.startswith("#")}
+        if self.sources:
+            names |= set(self.tool("alterx", "-l", self.listing("seeds", self.sources), "-enrich",
+                                   "-silent", "-duc", "-limit", self.args.max_permutations))
+        found = self.lookup(self.scope.filter(names) - set(self.sources))
+        # With wildcard DNS every guess "exists". Ask for a random name under each parent:
+        # if that resolves, guesses below the parent prove nothing.
+        probes = {f"{secrets.token_hex(8)}.{p}": p for p in {h.split(".", 1)[1] for h in found}}
+        wild = {probes[h] for h in self.lookup({h for h in probes if self.scope.allows(h)})}
+        kept = {h: r for h, r in found.items() if h.split(".", 1)[1] not in wild}
+        self.add(kept, "guessing")
+        self.dns.update(kept)
+        return kept, wild
+
+    def scan_ports(self, hosts):
+        if not hosts:
+            return
+        rows = self.tool("naabu", "-list", self.listing("ports", hosts), "-top-ports",
+                         self.args.top_ports, "-s", "c", "-ec", "-rate", self.args.port_rate,
+                         "-json", "-silent", "-duc")
+        for r in jsonl(rows):
+            if r.get("host") in hosts and isinstance(r.get("port"), int):
+                self.ports.setdefault(r["host"], set()).add(r["port"])
+
+    def probe(self, hosts):
+        """Probe hosts over HTTP, then do the same for new hosts named in the responses."""
+        for _ in range(MAX_ROUNDS):
+            if not hosts:
+                return
+            if self.args.ports:
+                self.scan_ports(hosts)
+            targets = set(hosts) | {f"{h}:{p}" for h in hosts for p in self.ports.get(h, ())
+                                    if p not in (80, 443)}
+            # Redirects are recorded but not followed: they can lead out of scope.
+            rows = list(jsonl(self.tool(
+                "httpx", "-l", self.listing("http", targets), "-json", "-silent", "-duc", "-sc",
+                "-title", "-td", "-server", "-location", "-efqdn", "-rl", self.args.rate,
+                *self.headers())))
+            names = []
+            for r in rows:
+                if clean_host(r.get("url", "")) in self.live:
+                    self.sites[r["url"]] = r
+                    names += (r.get("body_fqdn") or []) + [r.get("location") or ""]
+            hosts = self.discover(names, "page content")
+
+    def crawl(self):
+        urls = self.tool("katana", "-list", self.listing("crawl", self.sites), "-d", "3", "-jc",
+                         "-kf", "all", "-fs", "fqdn", "-dr", "-rl", self.args.rate,
+                         "-silent", "-duc", *self.headers())
+        before = len(self.urls)
+        self.add_urls(urls)
+        self.probe(self.discover(urls, "crawling"))
+        return len(self.urls) - before
+
+    def run(self):
+        a, step = self.args, self.ui.step
+        with step("Public sources") as done:
+            self.passive()
+            done(f"{len(self.sources)} names, {len(self.urls)} URLs")
+        if a.passive:
+            return
+        with step("DNS resolution") as done:
+            self.dns.update(self.lookup(set(self.sources)))
+            done(f"{len(self.live)} live hosts")
+        if a.dns and self.live:
+            with step("DNS records") as done:
+                done(f"+{len(self.dns_records())} hosts")
+        if a.tls and self.live:
+            with step("TLS certificates") as done:
+                done(f"+{len(self.certificates())} hosts")
+        if a.guess and self.scope.roots:
+            with step("Guessing names") as done:
+                kept, wild = self.guess()
+                done(f"+{len(kept)} hosts" + (f", {len(wild)} wildcard zones skipped" if wild else ""))
+        if self.live:
+            with step("Ports and websites" if a.ports else "Websites") as done:
+                self.probe(self.live)
+                done(f"{len(self.sites)} sites")
+        if a.crawl and self.sites:
+            with step("Crawling") as done:
+                done(f"+{self.crawl()} URLs")
+
+    # -- results
+
+    def results(self, name, started, before):
+        by_host = {}
+        for url, row in self.sites.items():
+            by_host.setdefault(clean_host(url), []).append(row)
+        empty = {"ips": [], "cname": [], "cdn": ""}
+        hosts = [{"host": h, **self.dns.get(h, empty), "ports": sorted(self.ports.get(h, ())),
+                  "tags": tags(h, by_host.get(h, []), self.ports.get(h, ())) if h in self.live
+                  or self.args.passive else [],
+                  "sources": sorted(self.sources[h])} for h in sorted(self.sources)]
+        sites = [{"url": url, "status": r.get("status_code") or 0, "title": safe(r.get("title")),
+                  "tech": [safe(t) for t in r.get("tech") or []], "server": safe(r.get("webserver")),
+                  "location": safe(r.get("location"))} for url, r in self.sites.items()]
+        sites.sort(key=lambda s: (s["status"], s["url"]))
+        new = sorted(self.live - before) if before is not None else []
+        counts = {"names found": len(hosts)}
+        if not self.args.passive:
+            counts.update({"live hosts": len(self.live), "live sites": len(sites)})
+            if self.args.ports:
+                counts["open ports"] = sum(map(len, self.ports.values()))
+            if before is not None:
+                counts["new since last run"] = len(new)
+        counts["URLs"] = len(self.urls)
+        return {"name": name, "started": started, "scope": self.scope.include, "counts": counts,
+                "warnings": self.warnings, "new": new, "dangling": dangling(self.dns),
+                "sites": sites, "hosts": hosts, "records": self.records}
+
+    def save(self, data):
+        with_params, params, scripts = url_lists(self.urls)
+        files = {
+            "hosts.txt": self.sources, "live-hosts.txt": self.live, "sites.txt": self.sites,
+            "ports.txt": {f"{h}:{p}" for h, ps in self.ports.items() for p in ps},
+            "ips.txt": {ip for r in self.dns.values() for ip in r["ips"]},
+            "new.txt": data["new"], "urls.txt": self.urls, "urls-with-params.txt": with_params,
+            "params.txt": params, "js.txt": scripts,
+            "dangling-cnames.txt": {f"{h} {' '.join(c)}" for h, c in data["dangling"].items()},
+        }
+        for name, items in files.items():
+            if items:  # no empty files
+                write(self.out / name, items)
+        (self.out / "report.html").write_text(render_html(data))
+        (self.out / "results.json").write_text(json.dumps(data, indent=2) + "\n")
+
+
+def previous_live(base, current):
+    """Live hosts of the latest finished run that resolved names, or None."""
+    for d in sorted((d for d in base.iterdir() if d != current), reverse=True):
         try:
-            found += crtsh(root)
-        except (OSError, ValueError) as e:
-            run.warn(f"crt.sh failed for {root}: {e}")
-    return scope.filter(found)
-
-
-def resolve(run, hosts, args):
-    """Return {host: [ips]} for the names that have an address."""
-    if not hosts:
-        return {}
-    listing = write(run.out / "raw" / "to-resolve.txt", hosts)
-    cmd = ["-l", listing, "-a", "-aaaa", "-json", "-silent", "-duc", "-rl", args.dns_rate]
-    if args.resolvers:
-        cmd += ["-r", args.resolvers]
-    live = {}
-    for row in jsonl(run.tool("dnsx", *cmd)):
-        host = clean_host(row.get("host", ""))
-        ips = (row.get("a") or []) + (row.get("aaaa") or [])
-        if host in hosts and ips:
-            live[host] = sorted(set(ips))
-    return live
-
-
-def guess(run, scope, known, args):
-    """Wordlist and permutation guesses, minus anything under wildcard DNS."""
-    words = [w.strip() for w in Path(args.wordlist).read_text().splitlines()]
-    names = {f"{w}.{r}" for r in scope.roots for w in words if w and not w.startswith("#")}
-    if known:
-        seeds = write(run.out / "raw" / "seeds.txt", known)
-        names |= set(run.tool("alterx", "-l", seeds, "-silent", "-duc",
-                              "-limit", args.max_permutations))
-    live = resolve(run, scope.filter(names) - known, args)
-    # With wildcard DNS every guess "exists". Ask for a random name under each parent:
-    # if that resolves, guesses below the parent prove nothing.
-    parents = {h.split(".", 1)[1] for h in live}
-    probes = {f"{secrets.token_hex(8)}.{p}": p for p in parents}
-    allowed = {h for h in probes if scope.allows(h)}
-    wild = {probes[h] for h in resolve(run, allowed, args)}
-    if wild:
-        log(f"  wildcard DNS, guesses dropped under: {', '.join(sorted(wild))}")
-    return {h: ips for h, ips in live.items() if h.split(".", 1)[1] not in wild}
-
-
-def probe(run, live, args):
-    listing = write(run.out / "resolved.txt", live)
-    cmd = ["-l", listing, "-json", "-silent", "-duc", "-sc", "-title", "-td", "-location",
-           "-rl", args.rate]
-    for h in args.header:
-        cmd += ["-H", h]
-    # Redirects are recorded but not followed: they can lead out of scope.
-    return [r for r in jsonl(run.tool("httpx", *cmd))
-            if r.get("url") and clean_host(r["url"]) in live]
-
-
-def previous_hosts(base, current):
-    runs = [d for d in base.iterdir() if d != current and (d / "summary.json").exists()]
-    if not runs:
-        return None
-    return set((max(runs) / "resolved.txt").read_text().split())
+            data = json.loads((d / "results.json").read_text())
+        except (OSError, ValueError):
+            continue
+        if data.get("finished") and "live hosts" in data["counts"]:
+            return {h["host"] for h in data["hosts"] if h["ips"]}
+    return None
 
 
 def parse_args(argv):
     p = argparse.ArgumentParser(description="Enumerate the hosts of an authorised scope.")
     p.add_argument("scope", type=Path, help="scope file (see scope.example.txt)")
     p.add_argument("-o", "--output", type=Path, default=HERE / "output")
-    p.add_argument("--passive", action="store_true",
-                   help="only query public sources; send nothing to the target")
-    p.add_argument("--guess", action="store_true", help="add wordlist and permutation guessing")
-    p.add_argument("--tls", action="store_true", help="read more names from TLS certificates")
-    p.add_argument("--ports", action="store_true", help="scan the top 100 TCP ports")
-    p.add_argument("--crawl", action="store_true", help="crawl live sites, staying on each host")
-    p.add_argument("--full", action="store_true", help="--guess --tls --ports --crawl")
-    p.add_argument("-w", "--wordlist", default=HERE / "wordlists" / "small.txt")
-    p.add_argument("-r", "--resolvers", help="file of DNS resolvers")
     p.add_argument("-H", "--header", action="append", default=[],
                    help='header added to HTTP requests, e.g. "X-Bug-Bounty: me"')
-    p.add_argument("--rate", type=int, default=20, help="HTTP requests/s and port packets/s")
-    p.add_argument("--dns-rate", type=int, default=100, help="DNS queries/s")
-    p.add_argument("--max-permutations", type=int, default=20000)
-    p.add_argument("--timeout", type=int, default=3600, help="seconds allowed per tool run")
-    args = p.parse_args(argv)
-    if args.full:
-        args.guess = args.tls = args.ports = args.crawl = True
-    if args.passive and (args.guess or args.tls or args.ports or args.crawl):
+    g = p.add_argument_group("what to run (default: public sources, DNS, websites)")
+    g.add_argument("--passive", action="store_true", help="public sources only, target not contacted")
+    g.add_argument("--full", action="store_true", help="everything below")
+    g.add_argument("--dns", action="store_true", help="MX/NS/TXT/SRV/CAA records and zone transfer")
+    g.add_argument("--tls", action="store_true", help="names in TLS certificates")
+    g.add_argument("--guess", action="store_true", help="wordlist and permutation guessing")
+    g.add_argument("--ports", action="store_true", help="scan ports and probe websites on them")
+    g.add_argument("--crawl", action="store_true", help="crawl live sites, staying on each host")
+    g = p.add_argument_group("tuning")
+    g.add_argument("-w", "--wordlist", default=HERE / "wordlists" / "small.txt")
+    g.add_argument("-r", "--resolvers", help="file of DNS resolvers")
+    g.add_argument("--top-ports", choices=("100", "1000", "full"), default="100")
+    g.add_argument("--rate", type=int, default=20, help="HTTP requests/s (20)")
+    g.add_argument("--dns-rate", type=int, default=100, help="DNS queries/s (100)")
+    g.add_argument("--port-rate", type=int, default=100, help="port scan packets/s (100)")
+    g.add_argument("--max-permutations", type=int, default=20000)
+    g.add_argument("--timeout", type=int, default=3600, help="seconds allowed per tool run (3600)")
+    a = p.parse_args(argv)
+    if a.full:
+        a.dns = a.tls = a.guess = a.ports = a.crawl = True
+    if a.passive and (a.dns or a.tls or a.guess or a.ports or a.crawl):
         p.error("--passive cannot be combined with active options")
-    if min(args.rate, args.dns_rate, args.max_permutations, args.timeout) < 1:
+    if min(a.rate, a.dns_rate, a.port_rate, a.max_permutations, a.timeout) < 1:
         p.error("rates, limits and timeouts must be at least 1")  # 0 means "unlimited" to some tools
-    return args
+    return a
 
 
 def main(argv=None):
@@ -186,84 +383,35 @@ def main(argv=None):
             Path(args.wordlist).read_text()
     except (OSError, ScopeError) as e:
         sys.exit(f"error: {e}")
-    needed = ["subfinder", "gau"] if scope.roots else []
+    needed = ["gau"] + (["subfinder"] if scope.roots else [])
     if not args.passive:
         needed += ["dnsx", "httpx"]
-    needed += [t for on, t in ((args.guess, "alterx"), (args.tls, "tlsx"),
-                               (args.ports, "naabu"), (args.crawl, "katana")) if on]
+    needed += [t for on, t in ((args.tls, "tlsx"), (args.guess, "alterx"), (args.ports, "naabu"),
+                               (args.crawl, "katana")) if on]
     missing = [t for t in needed if not (BIN / t).exists()]
     if missing:
         sys.exit(f"error: missing {', '.join(missing)}. Run: python3 install.py")
 
-    base = args.output / args.scope.stem
-    out = base / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    name, now = args.scope.stem, datetime.now()
+    out = (args.output / name / now.strftime("%Y%m%d-%H%M%S-%f")).resolve()
     (out / "raw").mkdir(parents=True)
-    run = Runner(out, args.timeout)
-    for rule in scope.include:
-        log(f"in scope:     {rule}")
-    for rule in scope.exclude:
-        log(f"out of scope: {rule}")
-
-    log("[*] passive sources")
-    hosts = scope.exact | passive(run, scope)
-    summary = {"hosts": len(hosts)}
-    if not args.passive:
-        log(f"[*] resolving {len(hosts)} names")
-        live = resolve(run, hosts, args)
-        if args.tls and live:
-            log("[*] reading TLS certificates")
-            names = run.tool("tlsx", "-l", write(out / "raw" / "tls.txt", live),
-                             "-san", "-cn", "-resp-only", "-silent", "-duc")
-            extra = scope.filter(names) - hosts
-            hosts |= extra
-            live.update(resolve(run, extra, args))
-        if args.guess:
-            log("[*] guessing names")
-            guessed = guess(run, scope, hosts, args)
-            hosts |= set(guessed)
-            live.update(guessed)
-        log(f"[*] probing {len(live)} live hosts over HTTP")
-        (out / "dns.json").write_text(json.dumps(live, indent=2, sort_keys=True) + "\n")
-        sites = probe(run, live, args) if live else []
-        write(out / "resolved.txt", live)
-        (out / "http.jsonl").write_text("".join(json.dumps(r) + "\n" for r in sites))
-        urls = write(out / "urls.txt", {r["url"] for r in sites})
-        summary.update(hosts=len(hosts), resolved=len(live), sites=len(sites))
-        if args.ports and live:
-            log("[*] scanning ports")
-            rows = jsonl(run.tool("naabu", "-list", out / "resolved.txt", "-top-ports", "100",
-                                  "-s", "c", "-rate", args.rate, "-json", "-silent", "-duc"))
-            ports = {f"{r['host']}:{r['port']}" for r in rows if r.get("host") in live and "port" in r}
-            write(out / "ports.txt", ports)
-            summary["open_ports"] = len(ports)
-        if args.crawl and sites:
-            log("[*] crawling")
-            cmd = ["-list", urls, "-d", "2", "-fs", "fqdn", "-dr", "-rl", args.rate,
-                   "-silent", "-duc"]
-            for h in args.header:
-                cmd += ["-H", h]
-            found = {u for u in run.tool("katana", *cmd) if clean_host(u) in live}
-            write(out / "crawl.txt", found)
-            summary["crawled_urls"] = len(found)
-        before = previous_hosts(base, out)
-        if before is not None:
-            new = set(live) - before
-            write(out / "new.txt", new)
-            summary["new_since_last_run"] = len(new)
-    write(out / "hosts.txt", hosts)
-    summary["warnings"] = run.warnings
-    # A passive run has no resolved.txt, so it must not become the baseline for new.txt.
-    name = "summary-passive.json" if args.passive else "summary.json"
-    (out / name).write_text(json.dumps(summary, indent=2) + "\n")
-    log("\n" + "\n".join(f"{k}: {v}" for k, v in summary.items() if k != "warnings"))
-    if run.warnings:
-        log(f"INCOMPLETE: {len(run.warnings)} warning(s) above")
+    ui = Terminal()
+    ui.header(scope)
+    job = Kashaf(args, scope, out, ui)
+    finished = False
+    try:
+        job.run()
+        finished = True
+    except KeyboardInterrupt:
+        job.warn("interrupted, results so far were saved")
+    before = None if args.passive else previous_live(out.parent, out)
+    data = job.results(name, now.strftime("%Y-%m-%d %H:%M"), before)
+    data["finished"] = finished
+    job.save(data)
+    ui.results(data, out)
     print(out)
-    return 1 if run.warnings else 0
+    return 1 if job.warnings else 0
 
 
 if __name__ == "__main__":
-    try:
-        sys.exit(main())
-    except KeyboardInterrupt:
-        sys.exit(130)
+    sys.exit(main())

@@ -29,41 +29,50 @@ IPs, CIDRs, ports and paths are rejected.
 
 ```sh
 ./kashaf.py scope.txt --passive                     # public sources only
-./kashaf.py scope.txt                               # + DNS and HTTP checks
+./kashaf.py scope.txt                               # + DNS and websites
 ./kashaf.py scope.txt --full -H "X-Bug-Bounty: me"  # everything
 ```
 
 | Option | Adds | Tool |
 |---|---|---|
-| (always) | public sources | subfinder, gau, crt.sh |
-| (default) | DNS resolution, HTTP status, title, technologies | dnsx, httpx |
+| (always) | subdomains and old URLs from public sources | subfinder, gau, crt.sh |
+| (default) | live hosts, websites, titles, technologies, hosts named in pages | dnsx, httpx |
+| `--dns` | MX, NS, TXT, SRV, CAA records and a zone transfer attempt | dnsx |
 | `--tls` | names found in certificates | tlsx |
 | `--guess` | wordlist and permutations, with wildcard DNS filtering | alterx, dnsx |
-| `--ports` | top 100 TCP ports | naabu |
-| `--crawl` | URLs on live sites, depth 2 | katana |
+| `--ports` | open ports, and websites on unusual ports | naabu, httpx |
+| `--crawl` | URLs, JavaScript files, robots.txt, sitemaps | katana |
 
-Use `--rate` (default 20/s) and `--dns-rate` (default 100/s) to respect program limits.
-The built-in wordlist is small; pass a bigger one with `-w`.
-API keys in `~/.config/subfinder/provider-config.yaml` give subfinder many more results.
+In-scope hosts found by one step are passed on to the steps after it.
+
+Use `--rate` (HTTP, default 20/s), `--dns-rate` (100/s) and `--port-rate` (100/s) to respect
+program limits. `--top-ports` takes `100`, `1000` or `full`. The built-in wordlist is small;
+pass a bigger one with `-w`. API keys in `~/.config/subfinder/provider-config.yaml` give
+subfinder more sources.
 
 ## Results
 
-Each run gets its own folder, `output/<scope name>/<time>/`:
+The terminal shows live sites, hosts worth a look and a summary. Each run also gets its own
+folder, `output/<scope name>/<time>/`. Empty files are not created.
 
-- `hosts.txt`: all in-scope names found
-- `resolved.txt`, `dns.json`: names that resolve, and their IPs
-- `urls.txt`, `http.jsonl`: live sites and details
-- `ports.txt`, `crawl.txt`: with `--ports` and `--crawl`
-- `new.txt`: hosts that were not in the previous active run
-- `summary.json`: counts and warnings (`summary-passive.json` for passive runs)
-- `raw/`: unfiltered tool output, **which can contain out-of-scope names**
+| File | Content |
+|---|---|
+| `report.html` | everything in one page, with a filter box |
+| `results.json` | the same data for scripts |
+| `hosts.txt`, `live-hosts.txt` | all names found, and those that resolve |
+| `sites.txt`, `ports.txt`, `ips.txt` | websites, open ports, addresses |
+| `new.txt` | live hosts that were not in the previous finished run |
+| `dangling-cnames.txt` | possible subdomain takeovers, to verify by hand |
+| `urls.txt`, `js.txt` | known URLs and JavaScript files |
+| `urls-with-params.txt`, `params.txt` | one URL per endpoint with parameters, and parameter names |
+| `raw/` | unfiltered tool output, **which can contain out-of-scope names** |
 
 The exit code is 1 if any source or tool failed, so incomplete runs are visible.
 
 ## Good to know
 
 - Passive sources receive your root domains.
-- An in-scope name can point to a third-party service. Check `dns.json` before testing it.
+- An in-scope name can point to a third-party service. Check the CNAME column in the report before testing it.
 - Scope files and results are in `.gitignore`.
 
 Tests (offline): `python3 -m unittest discover -s tests`
