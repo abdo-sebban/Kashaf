@@ -1,0 +1,6 @@
+# Program scopes and results are often confidential: never commit them.
+scope*.txt
+!scope.example.txt
+output/
+bin/
+__pycache__/

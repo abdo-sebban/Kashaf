@@ -1,0 +1,8 @@
+# One rule per line. Copy this file to scope.txt and edit it.
+*.example.com            # every subdomain (NOT example.com itself)
+example.com              # exactly this host
+app.example.org          # exactly this host, nothing is enumerated below it
+
+# Out of scope: start with "!". Always wins, and covers everything below the host.
+!status.example.com
+!*.corp.example.com
